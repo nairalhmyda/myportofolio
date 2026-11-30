@@ -3,6 +3,7 @@ import uuid
 
 from django.contrib.auth.models import Group, User
 from django.urls import reverse
+from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
 from main.models import Experience
@@ -53,21 +54,37 @@ class ExperienceAPITest(APITestCase):
             "category": "research",
         }
 
+    def authenticate_with_token(self, user):
+        response = self.client.post(
+            reverse("api:api_token_auth"),
+            {"username": user.username, "password": "test-password"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        token = response.data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+        return token
+
     def test_public_list_detail_search(self):
         response = self.client.get(self.list_url)
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.data[0]["id"],
-            str(self.experience.pk),
-        )
-        self.assertTrue(response.data[0]["is_ongoing"])
-        self.assertEqual(response.data[0]["star_count"], 0)
-        self.assertFalse(response.data[0]["is_starred"])
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data), 1)
+        item = response.data[0]
+        self.assertEqual(item["id"], str(self.experience.pk))
+        self.assertEqual(item["category"], "volunteer")
+        self.assertEqual(item["category_display"], "Volunteer")
+        self.assertIsNotNone(item["started_at"])
+        self.assertIsNone(item["ended_at"])
+        self.assertIsNone(item["thumbnail"])
+        self.assertTrue(item["is_ongoing"])
+        self.assertEqual(item["star_count"], 0)
+        self.assertFalse(item["is_starred"])
+        self.assertEqual(item["starred_by_names"], [])
 
-        self.assertEqual(
-            self.client.get(self.detail_url).status_code, 200
-        )
+        detail = self.client.get(self.detail_url)
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail.data, item)
 
         response = self.client.get(
             self.list_url, {"title": "MENTOR"}
@@ -80,31 +97,55 @@ class ExperienceAPITest(APITestCase):
         self.assertEqual(response.data, [])
 
     def test_guest_and_regular_cannot_write(self):
-        for user in (None, self.regular):
+        for user, expected_status in (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.regular, status.HTTP_403_FORBIDDEN),
+        ):
             with self.subTest(user=str(user)):
-                self.client.force_authenticate(user=user)
+                if user is not None:
+                    self.authenticate_with_token(user)
 
                 response = self.client.post(
                     self.list_url, self.payload, format="json"
                 )
-                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.status_code, expected_status)
 
                 response = self.client.patch(
                     self.detail_url,
                     {"title": "Changed"},
                     format="json",
                 )
-                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.status_code, expected_status)
 
                 response = self.client.delete(self.detail_url)
-                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.status_code, expected_status)
+
+        self.assertEqual(Experience.objects.count(), 1)
+        self.experience.refresh_from_db()
+        self.assertEqual(self.experience.title, "Mentor Agama")
+
+    def test_invalid_and_revoked_tokens_cannot_write(self):
+        revoked = self.authenticate_with_token(self.owner)
+        response = self.client.post(reverse("api:api_logout"))
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+        for token_state, token in (("invalid", "invalid-token"), ("revoked", revoked)):
+            with self.subTest(token_state=token_state):
+                self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+                create_response = self.client.post(self.list_url, self.payload, format="json")
+                edit_response = self.client.patch(
+                    self.detail_url, {"title": "Changed"}, format="json",
+                )
+                for response in (create_response, edit_response):
+                    self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+                    self.assertEqual(response.headers["WWW-Authenticate"], "Token")
 
         self.assertEqual(Experience.objects.count(), 1)
         self.experience.refresh_from_db()
         self.assertEqual(self.experience.title, "Mentor Agama")
 
     def test_editor_can_edit_but_not_create_or_delete(self):
-        self.client.force_authenticate(user=self.editor)
+        self.authenticate_with_token(self.editor)
 
         response = self.client.patch(
             self.detail_url,
@@ -125,10 +166,12 @@ class ExperienceAPITest(APITestCase):
         self.assertEqual(response.status_code, 403)
 
     def test_superuser_can_create_update_delete(self):
-        self.client.force_authenticate(user=self.owner)
+        self.authenticate_with_token(self.owner)
 
         response = self.client.post(
-            self.list_url, self.payload, format="json"
+            self.list_url,
+            {**self.payload, "thumbnail": None, "ended_at": None},
+            format="json",
         )
         self.assertEqual(response.status_code, 201)
 
@@ -138,9 +181,12 @@ class ExperienceAPITest(APITestCase):
             args=[created_id],
         )
 
-        self.assertTrue(
-            Experience.objects.filter(pk=created_id).exists()
-        )
+        created = Experience.objects.get(pk=created_id)
+        self.assertEqual(created.title, self.payload["title"])
+        self.assertEqual(created.description, self.payload["description"])
+        self.assertEqual(created.category, self.payload["category"])
+        self.assertIsNone(created.thumbnail)
+        self.assertIsNone(created.ended_at)
 
         response = self.client.put(
             created_url,
@@ -175,11 +221,15 @@ class ExperienceAPITest(APITestCase):
             self.assertEqual(response.status_code, 400)
             self.assertIn(field, response.data)
 
+        forged_id = str(uuid.uuid4())
         response = self.client.post(
             self.list_url,
             {
                 **self.payload,
+                "id": forged_id,
                 "title": "<b>Clean</b>",
+                "category_display": "Forged",
+                "started_at": "2000-01-01T00:00:00Z",
                 "star_count": 100,
                 "is_starred": True,
                 "starred_by": [self.regular.pk],
@@ -188,7 +238,10 @@ class ExperienceAPITest(APITestCase):
         )
 
         self.assertEqual(response.status_code, 201)
+        self.assertNotEqual(response.data["id"], forged_id)
         self.assertEqual(response.data["title"], "Clean")
+        self.assertEqual(response.data["category_display"], "Research")
+        self.assertNotEqual(response.data["started_at"], "2000-01-01T00:00:00Z")
         self.assertEqual(response.data["star_count"], 0)
         self.assertFalse(response.data["is_starred"])
 

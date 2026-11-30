@@ -78,7 +78,6 @@ def project_star(request, project_id):
 
 
 @api_view(["GET", "POST"])
-@authentication_classes([SessionAuthentication])
 @permission_classes([IsPortfolioOwnerOrEditorOrReadOnly])
 def experience_list(request):
     """Menampilkan, mencari, atau menambahkan Experience."""
@@ -152,7 +151,6 @@ def experience_list(request):
 
 
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
-@authentication_classes([SessionAuthentication])
 @permission_classes([IsPortfolioOwnerOrEditorOrReadOnly])
 def experience_detail(request, experience_id):
     """Mengambil, mengubah, atau menghapus satu Experience."""
