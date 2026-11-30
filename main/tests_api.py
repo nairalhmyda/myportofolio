@@ -44,14 +44,61 @@ class ProjectAPITest(APITestCase):
         self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
 
     def test_guest_and_visitor_cannot_write(self):
-        for user in (None, self.visitor):
+        for user, expected in (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.visitor, status.HTTP_403_FORBIDDEN),
+        ):
             self.client.force_authenticate(user=user)
-            self.assertEqual(self.client.post(self.list_url, self.payload, format="json").status_code, 403)
-            self.assertEqual(self.client.patch(self.detail_url, {"title": "Changed"}, format="json").status_code, 403)
-            self.assertEqual(self.client.delete(self.detail_url).status_code, 403)
+            self.assertEqual(self.client.post(self.list_url, self.payload, format="json").status_code, expected)
+            self.assertEqual(self.client.patch(self.detail_url, {"title": "Changed"}, format="json").status_code, expected)
+            self.assertEqual(self.client.delete(self.detail_url).status_code, expected)
         self.assertEqual(Project.objects.count(), 1)
         self.project.refresh_from_db()
         self.assertEqual(self.project.title, "Portfolio")
+
+    def test_token_login_create_edit_and_logout(self):
+        client = APIClient(enforce_csrf_checks=True)
+        token_url = reverse("api:api_token_auth")
+        logout_url = reverse("api:api_logout")
+
+        response = client.post(logout_url)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(response.headers["WWW-Authenticate"], "Token")
+
+        response = client.post(
+            token_url, {"username": "owner", "password": "test-password"}, format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        client.credentials(HTTP_AUTHORIZATION=f"Token {response.data['token']}")
+
+        response = client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIsInstance(response.data["id"], int)
+        self.assertEqual(response.data["year"], self.payload["year"])
+
+        response = client.patch(self.detail_url, {"title": "Updated"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        response = client.post(logout_url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertEqual(response.content, b"")
+        response = client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_development_cors_allows_flutter_requests(self):
+        origin = "http://localhost:5173"
+        response = self.client.options(
+            self.list_url,
+            HTTP_ORIGIN=origin,
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS="authorization,content-type",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.headers["Access-Control-Allow-Origin"], "*")
+        self.assertIn("authorization", response.headers["Access-Control-Allow-Headers"])
+
+        response = self.client.get(self.list_url, HTTP_HOST="10.0.2.2:8000")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
 
     def test_owner_can_create(self):
         self.client.force_authenticate(user=self.owner)
